@@ -5,14 +5,11 @@ import { AUTH_KDF_VERSION, AUTH_SALT_BYTES, isAuthSalt } from '../../src/utils/a
 /**
  * Paramètres de dérivation du secret d'authentification (voir src/utils/authKdf.ts).
  *
- * - `version: 1` et le sel du compte : le navigateur dérive le secret et n'envoie que lui ;
- * - `version: 0` : ancien compte dont le mot de passe n'a pas encore été converti. Le navigateur
- *   se connecte une dernière fois avec le mot de passe, puis demande la conversion.
- *
- * Une adresse inconnue reçoit `version: 1` et un sel fictif, stable pour une même adresse : la
- * réponse ne révèle pas si un compte existe.
+ * Le navigateur dérive le secret avec le sel renvoyé et n'envoie que lui. Une adresse inconnue
+ * et un compte sans sel (anciens comptes, plus aucun en service) reçoivent la même réponse : un
+ * sel fictif, stable pour une même adresse. La réponse ne révèle donc jamais si un compte existe.
  */
-export type PreloginParams = { version: 0 } | { version: typeof AUTH_KDF_VERSION; salt: string };
+export type PreloginParams = { version: typeof AUTH_KDF_VERSION; salt: string };
 
 const FAKE_SALT_KEY = crypto
   .createHash('sha256')
@@ -41,8 +38,24 @@ export async function getPreloginParams(email: string): Promise<PreloginParams> 
     fields: 'id,authSalt',
     skipTotal: true,
   });
-  const record = found.items[0] as { authSalt?: string } | undefined;
-  if (!record) return { version: AUTH_KDF_VERSION, salt: fakeAuthSalt(email) };
-  if (isAuthSalt(record.authSalt)) return { version: AUTH_KDF_VERSION, salt: record.authSalt };
-  return { version: 0 };
+  const record = found.items[0] as { id?: string; authSalt?: string } | undefined;
+  if (record?.id) {
+    const saltFound = await pb
+      .collection('auth_salts')
+      .getList(1, 1, {
+        filter: pb.filter('user = {:uid}', { uid: record.id }),
+        fields: 'authSalt',
+        skipTotal: true,
+      })
+      .catch(() => null);
+    const saltRecord = saltFound?.items[0] as { authSalt?: string } | undefined;
+    if (saltRecord && isAuthSalt(saltRecord.authSalt)) {
+      return { version: AUTH_KDF_VERSION, salt: saltRecord.authSalt };
+    }
+    if (isAuthSalt(record.authSalt)) {
+      return { version: AUTH_KDF_VERSION, salt: record.authSalt };
+    }
+  }
+  // Adresse inconnue, ou compte sans sel : même réponse, pour ne pas révéler l'existence du compte.
+  return { version: AUTH_KDF_VERSION, salt: fakeAuthSalt(email) };
 }

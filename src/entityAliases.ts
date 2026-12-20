@@ -3,6 +3,7 @@
  * par catégorie et même numérotation partout, pour que l'IA lise l'alias comme un indice de sa nature.
  */
 import { InvolvedEntity, InvolvedEntityType } from '../types';
+import { escapeRegex } from './escapeRegex';
 
 /** Préfixe anglais de l'alias selon la catégorie. */
 export const ALIAS_PREFIX: Record<InvolvedEntityType, string> = {
@@ -18,8 +19,6 @@ export const ALIAS_PREFIX: Record<InvolvedEntityType, string> = {
 const GENERATED_PREFIXES =
   'ENTITY|PERSON|COMPANY|VEHICLE|PLACE|DATE|OTHER|PERSONNE|VEHICULE|INDIVIDU|SOCIETE|LIEU';
 const GENERATED_ALIAS_REGEX = new RegExp(`^\\[\\s*(${GENERATED_PREFIXES})_(\\d+)\\s*\\]$`, 'i');
-
-const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** Alias suivant pour la catégorie : [PERSON_01], [PLACE_02]… numérotés par préfixe. */
 export function nextEntityAlias(

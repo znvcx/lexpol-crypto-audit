@@ -246,6 +246,49 @@ describe('Zero-Knowledge Security & Official Secrecy (Art. 320 CP)', () => {
 
       await setLocalIdentitiesOnlyEnabled(false);
     });
+
+    it('keeps the coordinates and the extra places on the device only', async () => {
+      await setLocalIdentitiesOnlyEnabled(true);
+      const note = {
+        id: 'note_places_1',
+        reference: 'NOTE-2026-2222',
+        eventAt: '2026-11-19T14:30',
+        location: 'Rue de Bourg 12, 1003 Lausanne',
+        coords: { lat: 46.5197, lng: 6.6323 },
+        places: [
+          {
+            id: 'pl_1',
+            alias: '[PLACE_02]',
+            label: 'Domicile du lésé',
+            address: 'Chemin des Roses 3, 1004 Lausanne',
+            coords: { lat: 46.53, lng: 6.64 },
+          },
+        ],
+        identities: [],
+        vehicles: [],
+        text: 'Intervention au [PLACE_02].',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        expiresAt: Date.now() + 86400000,
+      } as unknown as FieldNote;
+
+      const cloudNote = await prepareFieldNoteForCloudSync(note);
+      const serialized = JSON.stringify(cloudNote);
+      expect(serialized).not.toContain('Chemin des Roses');
+      expect(serialized).not.toContain('Domicile du lésé');
+      expect(serialized).not.toContain('46.5197');
+      expect(serialized).not.toContain('46.53');
+      expect(cloudNote.coords).toBeUndefined();
+      expect(cloudNote.places?.[0]).toEqual({ id: 'pl_1', alias: '[PLACE_02]', address: '' });
+
+      const rehydrated = hydrateFieldNoteWithLocalIdentities(cloudNote);
+      expect(rehydrated.coords).toEqual({ lat: 46.5197, lng: 6.6323 });
+      expect(rehydrated.places?.[0].address).toBe('Chemin des Roses 3, 1004 Lausanne');
+      expect(rehydrated.places?.[0].label).toBe('Domicile du lésé');
+      expect(rehydrated.places?.[0].coords).toEqual({ lat: 46.53, lng: 6.64 });
+
+      await setLocalIdentitiesOnlyEnabled(false);
+    });
   });
 
   describe('4. Hardened Deontology Sanitizer (Police jargon, IBAN, VIN, DOB, Case Refs)', () => {

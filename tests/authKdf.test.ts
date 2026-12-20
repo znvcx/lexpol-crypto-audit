@@ -9,7 +9,7 @@ import {
   newAuthSalt,
 } from '../../src/utils/authKdf';
 import { fakeAuthSalt } from '../services/authKdf';
-import { passwordUpgradeSchema, preloginSchema, registrationSignupSchema } from '../schemas';
+import { preloginSchema, registrationSignupSchema } from '../schemas';
 
 /** Calcul de référence indépendant (crypto de Node), pour vérifier la dérivation WebCrypto. */
 function referenceSecret(password: string, salt: string): string {
@@ -82,7 +82,13 @@ describe('Pré-connexion : sel fictif des adresses inconnues', () => {
 });
 
 describe('Schémas : le serveur ne reçoit jamais de mot de passe brut', () => {
-  const base = { email: 'agent@example.ch', name: '', preferredLanguage: 'fr' };
+  const base = {
+    email: 'agent@example.ch',
+    name: '',
+    preferredLanguage: 'fr',
+    termsAccepted: true,
+    termsVersion: '2026-09',
+  };
 
   it('refuse une inscription avec un mot de passe en clair (ancienne application)', () => {
     const raw = registrationSignupSchema.safeParse({
@@ -108,16 +114,5 @@ describe('Schémas : le serveur ne reçoit jamais de mot de passe brut', () => {
   it('ne met pas l’adresse en minuscules à la pré-connexion (PocketBase distingue la casse)', () => {
     const parsed = preloginSchema.parse({ email: '  Agent.Dupont@Example.ch ' });
     assert.equal(parsed.email, 'Agent.Dupont@Example.ch');
-  });
-
-  it('exige un sel valide pour convertir un ancien compte', () => {
-    assert.equal(
-      passwordUpgradeSchema.safeParse({ currentPassword: 'x', authSalt: 'nope' }).success,
-      false
-    );
-    assert.equal(
-      passwordUpgradeSchema.safeParse({ currentPassword: 'x', authSalt: newAuthSalt() }).success,
-      true
-    );
   });
 });

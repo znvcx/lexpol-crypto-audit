@@ -5,22 +5,19 @@
  * 1. L'utilisateur active le déverrouillage biométrique sur son appareil alors que son coffre est ouvert.
  * 2. Le navigateur crée un identifiant WebAuthn lié à l'authenticator matériel de l'appareil
  *    (`authenticatorAttachment: 'platform'`, `userVerification: 'required'`).
- * 3. La clé maître E2EE (DEK) est enveloppée (AES-GCM 256) avec une clé d'enveloppe non-extractible
- *    stockée dans IndexedDB (ou dérivée via l'extension WebAuthn PRF si le matériel la supporte)
- *    et liée cryptographiquement (AAD) au `credentialId` WebAuthn et à l'UID du compte.
- * 4. Lors d'un verrouillage rapide (« Fin de service ») ou d'une reprise de session sur cet appareil,
- *    la clé enveloppée biométrique ne peut être déverrouillée QU'APRÈS une assertion WebAuthn réussie
- *    (`navigator.credentials.get` avec `userVerification: 'required'`).
- * 5. À la déconnexion complète (`logoutUser`), l'enveloppe biométrique est purgée avec IndexedDB.
+ * 3. Le navigateur crée un identifiant WebAuthn lié à l'authenticator matériel de l'appareil
+ *    (`authenticatorAttachment: 'platform'`, `userVerification: 'required'`).
+ * 4. La clé maître E2EE (DEK) est chiffrée (AES-GCM 256) par une clé dérivée de la sortie matérielle
+ *    `prf` (HKDF-SHA256) et liée cryptographiquement (AAD) au `credentialId`, à l'UID et au `keyId`.
+ *    Si la création de l'identifiant ne renvoie pas de sortie `prf`, une assertion est tentée pour
+ *    l'évaluer ; sans résultat `prf` utilisable, l'enrôlement est refusé (aucun repli non lié à PRF).
+ * 5. À la déconnexion complète (`logoutUser`) ou à une rotation de clé, l'enveloppe biométrique est purgée.
  */
 import {
   base64ToBytes,
   bytesToBase64,
-  DeviceWrappedDek,
   randomBytes,
   StudioDek,
-  unwrapDekFromDevice,
-  wrapDekForDevice,
   WrappedKeyBlob,
 } from './studioE2ee';
 import { deviceStoreDelete, deviceStoreGet, deviceStoreSet } from './vaultDeviceStore';
@@ -29,16 +26,37 @@ export const BIOMETRIC_DEK_PREFIX = 'biometric:';
 const PRF_HKDF_INFO = 'lexpol-studio-webauthn-prf-kek-v2';
 const utf8Encoder = new TextEncoder();
 
+/** Résultat de l'extension WebAuthn PRF (absent des types DOM selon la version de TypeScript). */
+interface PrfExtensionResults {
+  prf?: { results?: { first?: ArrayBuffer } };
+}
+
+function getPrfFirst(credential: PublicKeyCredential): ArrayBuffer | undefined {
+  const extResults = (credential.getClientExtensionResults?.() || {}) as PrfExtensionResults;
+  return extResults.prf?.results?.first;
+}
+
 export interface BiometricVaultRecord {
   credentialId: string;
-  prfSupported: boolean;
-  prfSalt?: string;
-  /** Présent si PRF est supporté : la DEK est chiffrée par la sortie PRF matérielle. */
-  prfBlob?: WrappedKeyBlob;
-  /** Présent si PRF n'est pas supporté par l'OS : la DEK est enveloppée par une CryptoKey non-extractible dans IndexedDB, conditionnée par l'assertion biométrique WebAuthn. */
-  deviceWrapped?: DeviceWrappedDek;
+  prfSupported: true;
+  prfSalt: string;
+  /** La DEK est chiffrée par la sortie PRF matérielle. */
+  prfBlob: WrappedKeyBlob;
   keyId: string;
   createdAt: string;
+}
+
+function isValidPrfRecord(rec: unknown): rec is BiometricVaultRecord {
+  if (!rec || typeof rec !== 'object') return false;
+  const r = rec as Partial<BiometricVaultRecord>;
+  return Boolean(
+    r.credentialId &&
+      r.prfSupported === true &&
+      r.prfSalt &&
+      r.prfBlob?.iv &&
+      r.prfBlob?.ct &&
+      r.keyId
+  );
 }
 
 function biometricStorageKey(uid: string): string {
@@ -64,8 +82,14 @@ export async function hasBiometricVaultEnrollment(
 ): Promise<boolean> {
   if (!uid) return false;
   try {
-    const rec = await deviceStoreGet<BiometricVaultRecord>(biometricStorageKey(uid));
-    return Boolean(rec && rec.credentialId);
+    const key = biometricStorageKey(uid);
+    const rec = await deviceStoreGet<unknown>(key);
+    if (!rec) return false;
+    if (!isValidPrfRecord(rec)) {
+      await deviceStoreDelete(key).catch(() => undefined);
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -145,40 +169,55 @@ export async function enrollBiometricVaultUnlock(
   if (!cred) throw new Error('BIOMETRIC_CANCELLED');
 
   const credentialId = bytesToBase64(new Uint8Array(cred.rawId));
-  const extResults = (cred.getClientExtensionResults?.() || {}) as any;
-  const prfFirst: ArrayBuffer | undefined = extResults?.prf?.results?.first;
+  let prfFirst = getPrfFirst(cred);
 
-  if (prfFirst && prfFirst.byteLength >= 32) {
-    const kek = await derivePrfKek(prfFirst, prfSalt);
-    const iv = randomBytes(12);
-    const wrapped = await crypto.subtle.wrapKey('raw', dek.key, kek, {
-      name: 'AES-GCM',
-      iv: iv as BufferSource,
-      additionalData: prfAad(uid, credentialId, dek.keyId),
-    });
-    const record: BiometricVaultRecord = {
-      credentialId,
-      prfSupported: true,
-      prfSalt: bytesToBase64(prfSalt),
-      prfBlob: {
-        iv: bytesToBase64(iv),
-        ct: bytesToBase64(new Uint8Array(wrapped)),
+  // Certains navigateurs/authentificateurs n'évaluent PRF qu'à l'assertion (get) et non à la création.
+  if (!prfFirst || prfFirst.byteLength < 32) {
+    const evalAssertion = (await navigator.credentials.get({
+      publicKey: {
+        challenge: randomBytes(32) as BufferSource,
+        rpId: window.location.hostname,
+        allowCredentials: [
+          {
+            type: 'public-key',
+            id: cred.rawId,
+            transports: ['internal'],
+          },
+        ],
+        userVerification: 'required',
+        timeout: 60000,
+        extensions: {
+          prf: {
+            eval: {
+              first: prfSalt as BufferSource,
+            },
+          },
+        } as any,
       },
-      keyId: dek.keyId,
-      createdAt: new Date().toISOString(),
-    };
-    await deviceStoreSet(biometricStorageKey(uid), record);
-    return true;
+    })) as PublicKeyCredential | null;
+    if (!evalAssertion) throw new Error('BIOMETRIC_CANCELLED');
+    prfFirst = getPrfFirst(evalAssertion);
   }
 
-  // Fallback matériel (appareils Windows Hello / iOS sans extension PRF) :
-  // Enveloppe CryptoKey non-extractible dans IndexedDB protégée par une vérification biométrique obligatoire.
-  const deviceWrapped = await wrapDekForDevice(dek, uid);
+  if (!prfFirst || prfFirst.byteLength < 32) {
+    throw new Error('BIOMETRIC_PRF_UNSUPPORTED');
+  }
+
+  const kek = await derivePrfKek(prfFirst, prfSalt);
+  const iv = randomBytes(12);
+  const wrapped = await crypto.subtle.wrapKey('raw', dek.key, kek, {
+    name: 'AES-GCM',
+    iv: iv as BufferSource,
+    additionalData: prfAad(uid, credentialId, dek.keyId),
+  });
   const record: BiometricVaultRecord = {
     credentialId,
-    prfSupported: false,
+    prfSupported: true,
     prfSalt: bytesToBase64(prfSalt),
-    deviceWrapped,
+    prfBlob: {
+      iv: bytesToBase64(iv),
+      ct: bytesToBase64(new Uint8Array(wrapped)),
+    },
     keyId: dek.keyId,
     createdAt: new Date().toISOString(),
   };
@@ -193,14 +232,19 @@ export async function unlockDekWithBiometrics(
   uid: string,
   extractable = false
 ): Promise<StudioDek> {
-  const record = await deviceStoreGet<BiometricVaultRecord>(biometricStorageKey(uid));
-  if (!record || !record.credentialId) {
+  const key = biometricStorageKey(uid);
+  const record = await deviceStoreGet<unknown>(key);
+  if (!record) {
     throw new Error('BIOMETRIC_NOT_ENROLLED');
+  }
+  if (!isValidPrfRecord(record)) {
+    await deviceStoreDelete(key).catch(() => undefined);
+    throw new Error('BIOMETRIC_PRF_UNSUPPORTED');
   }
 
   const challenge = randomBytes(32);
   const credIdBytes = base64ToBytes(record.credentialId);
-  const prfSalt = record.prfSalt ? base64ToBytes(record.prfSalt) : randomBytes(32);
+  const prfSalt = base64ToBytes(record.prfSalt);
 
   const getOptions: CredentialRequestOptions = {
     publicKey: {
@@ -215,17 +259,13 @@ export async function unlockDekWithBiometrics(
       ],
       userVerification: 'required',
       timeout: 60000,
-      ...(record.prfSupported
-        ? {
-            extensions: {
-              prf: {
-                eval: {
-                  first: prfSalt as BufferSource,
-                },
-              },
-            } as any,
-          }
-        : {}),
+      extensions: {
+        prf: {
+          eval: {
+            first: prfSalt as BufferSource,
+          },
+        },
+      } as any,
     },
   };
 
@@ -234,32 +274,23 @@ export async function unlockDekWithBiometrics(
     throw new Error('BIOMETRIC_CANCELLED');
   }
 
-  if (record.prfSupported && record.prfBlob) {
-    const extResults = (assertion.getClientExtensionResults?.() || {}) as any;
-    const prfFirst: ArrayBuffer | undefined = extResults?.prf?.results?.first;
-    if (!prfFirst) throw new Error('BIOMETRIC_PRF_FAILED');
-    const kek = await derivePrfKek(prfFirst, prfSalt);
-    const key = await crypto.subtle.unwrapKey(
-      'raw',
-      base64ToBytes(record.prfBlob.ct) as BufferSource,
-      kek,
-      {
-        name: 'AES-GCM',
-        iv: base64ToBytes(record.prfBlob.iv) as BufferSource,
-        additionalData: prfAad(uid, record.credentialId, record.keyId),
-      },
-      { name: 'AES-GCM', length: 256 },
-      extractable,
-      ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey']
-    );
-    return { key, keyId: record.keyId };
-  }
-
-  if (record.deviceWrapped) {
-    return unwrapDekFromDevice(record.deviceWrapped, uid, extractable);
-  }
-
-  throw new Error('BIOMETRIC_CORRUPTED');
+  const prfFirst = getPrfFirst(assertion);
+  if (!prfFirst || prfFirst.byteLength < 32) throw new Error('BIOMETRIC_PRF_FAILED');
+  const kek = await derivePrfKek(prfFirst, prfSalt);
+  const unwrappedKey = await crypto.subtle.unwrapKey(
+    'raw',
+    base64ToBytes(record.prfBlob.ct) as BufferSource,
+    kek,
+    {
+      name: 'AES-GCM',
+      iv: base64ToBytes(record.prfBlob.iv) as BufferSource,
+      additionalData: prfAad(uid, record.credentialId, record.keyId),
+    },
+    { name: 'AES-GCM', length: 256 },
+    extractable,
+    ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey']
+  );
+  return { key: unwrappedKey, keyId: record.keyId };
 }
 
 /** Supprime l'enrôlement biométrique sur cet appareil pour ce compte. */

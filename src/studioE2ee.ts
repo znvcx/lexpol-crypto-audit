@@ -28,6 +28,8 @@ export const RECORD_PREFIX = 'ENCv2:';
 /** Format v3 : le texte chiffré est lié à son enregistrement (collection, identifiant, échéance). */
 export const RECORD_PREFIX_V3 = 'ENCv3:';
 export const PBKDF2_MIN_ITERATIONS = 600_000;
+/** Plafond : des paramètres venus du serveur ne doivent pas bloquer l'onglet (déni de service). */
+export const PBKDF2_MAX_ITERATIONS = 10_000_000;
 export const RECOVERY_PHRASE_WORD_COUNT = 24;
 export const UNREADABLE_PLACEHOLDER = '[Données chiffrées illisibles]';
 
@@ -79,22 +81,32 @@ export interface StudioKeyEnvelopes {
   wrappedDekPhrase: WrappedKeyBlob;
 }
 
+export type KeyRotationMode = 'convenience' | 'revocation';
+
 /** Rechiffrement en cours après une réinitialisation de la phrase de récupération. */
 export interface StudioKeyRotation {
+  /** `convenience` (reprise possible par l'ancien secret) ou `revocation` (ancien secret révoqué). */
+  mode?: KeyRotationMode;
   startedAt: string;
   next: StudioKeyEnvelopes;
-  /** Nouvelle DEK chiffrée par l'actuelle, et inversement : l'un ou l'autre secret suffit à reprendre. */
-  wrappedNextDekByCurrent: WrappedKeyBlob;
+  /** Nouvelle DEK chiffrée par l'actuelle (mode `convenience` uniquement ; absente en mode `revocation`). */
+  wrappedNextDekByCurrent?: WrappedKeyBlob;
   wrappedCurrentDekByNext: WrappedKeyBlob;
 }
 
 /** Contenu de `users/{uid}/settings/crypto` : uniquement des données chiffrées ou publiques. */
 export interface StudioCryptoDocument extends StudioKeyEnvelopes {
   version: typeof E2EE_SCHEME_VERSION;
+  /** Compteur monotone authentifié par `metadataAuth` contre le retour arrière. */
+  generation?: number;
+  /** Tag AES-GCM authentifiant `generation` et les métadonnées en clair du document. */
+  metadataAuth?: WrappedKeyBlob;
   createdAt: string;
   updatedAt: string;
   legacyMigratedAt?: string;
   stylePromptMigratedAt?: string;
+  /** Date du chiffrement effectif de `users.writingStylePrompt` au format ENCv3 (`users|<uid>`). */
+  stylePromptEncryptedAt?: string;
   /** Date de la réécriture de tous les enregistrements au format ENCv3 (liés à leur enregistrement). */
   recordBindingMigratedAt?: string;
   rotation?: StudioKeyRotation;
@@ -297,6 +309,7 @@ export async function derivePasswordKek(
     params.name !== 'PBKDF2' ||
     params.hash !== 'SHA-256' ||
     !(params.iterations >= PBKDF2_MIN_ITERATIONS) ||
+    !(params.iterations <= PBKDF2_MAX_ITERATIONS) ||
     !hasExpectedSalt(params.salt)
   ) {
     throw new VaultCryptoError('kdf-params', 'Password KDF parameters below the required minimum');
@@ -448,6 +461,92 @@ export async function createKeyEnvelopes(options: {
   return envelopes;
 }
 
+function cryptoDocMetadataAad(doc: StudioCryptoDocument, uid: string): Uint8Array {
+  const payload = JSON.stringify({
+    v: doc.version,
+    uid,
+    keyId: doc.keyId,
+    generation: doc.generation ?? 0,
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+    legacyMigratedAt: doc.legacyMigratedAt || null,
+    stylePromptMigratedAt: doc.stylePromptMigratedAt || null,
+    stylePromptEncryptedAt: doc.stylePromptEncryptedAt || null,
+    recordBindingMigratedAt: doc.recordBindingMigratedAt || null,
+    rotationMode: doc.rotation?.mode || null,
+    rotationStartedAt: doc.rotation?.startedAt || null,
+    rotationNextKeyId: doc.rotation?.next?.keyId || null,
+  });
+  return aad(uid, `crypto-doc-meta|${payload}`);
+}
+
+/** Authentifie la génération et les métadonnées du document du coffre avec la DEK active. */
+export async function signCryptoDocumentMetadata(
+  doc: StudioCryptoDocument,
+  uid: string,
+  dek: StudioDek
+): Promise<StudioCryptoDocument> {
+  const signed: StudioCryptoDocument = {
+    ...doc,
+    generation: doc.generation ?? 1,
+  };
+  const iv = randomBytes(12);
+  const ct = await crypto.subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv: iv as BufferSource,
+      additionalData: cryptoDocMetadataAad(signed, uid) as BufferSource,
+    },
+    dek.key,
+    new Uint8Array(0) as BufferSource
+  );
+  signed.metadataAuth = {
+    iv: bytesToBase64(iv),
+    ct: bytesToBase64(new Uint8Array(ct)),
+  };
+  return signed;
+}
+
+/** Vérifie le tag d'authentification des métadonnées du document du coffre. */
+export async function verifyCryptoDocumentMetadata(
+  doc: StudioCryptoDocument,
+  uid: string,
+  ring: Map<string, CryptoKey>
+): Promise<boolean> {
+  if (!doc.metadataAuth) return false;
+  const candidateKeys: CryptoKey[] = [];
+  if (doc.rotation?.next?.keyId) {
+    const nextKey = ring.get(doc.rotation.next.keyId);
+    if (nextKey) candidateKeys.push(nextKey);
+  }
+  const currentKey = ring.get(doc.keyId);
+  if (currentKey) candidateKeys.push(currentKey);
+  if (candidateKeys.length === 0) return false;
+
+  let iv: Uint8Array;
+  let ct: Uint8Array;
+  try {
+    iv = base64ToBytes(doc.metadataAuth.iv);
+    ct = base64ToBytes(doc.metadataAuth.ct);
+  } catch {
+    return false;
+  }
+  const additionalData = cryptoDocMetadataAad(doc, uid) as BufferSource;
+  for (const key of candidateKeys) {
+    try {
+      await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: iv as BufferSource, additionalData },
+        key,
+        ct as BufferSource
+      );
+      return true;
+    } catch {
+      // essayer la clé suivante
+    }
+  }
+  return false;
+}
+
 export async function createCryptoDocument(options: {
   uid: string;
   dek: StudioDek;
@@ -456,12 +555,14 @@ export async function createCryptoDocument(options: {
   now?: string;
 }): Promise<StudioCryptoDocument> {
   const now = options.now || new Date().toISOString();
-  return {
+  const doc: StudioCryptoDocument = {
     version: E2EE_SCHEME_VERSION,
+    generation: 1,
     createdAt: now,
     updatedAt: now,
     ...(await createKeyEnvelopes(options)),
   };
+  return signCryptoDocumentMetadata(doc, options.uid, options.dek);
 }
 
 export type UnlockSecret = { password: string } | { phraseEntropy: Uint8Array };
@@ -509,6 +610,12 @@ export async function unlockCryptoDocument(
   }
   if (doc.rotation) {
     if (current) {
+      if (!doc.rotation.wrappedNextDekByCurrent) {
+        throw new VaultCryptoError(
+          'wrong-secret',
+          'Old secret has been revoked; unlock with the new secret'
+        );
+      }
       next = await unwrapDek(
         doc.rotation.wrappedNextDekByCurrent,
         current.key,
@@ -529,6 +636,12 @@ export async function unlockCryptoDocument(
   const active = next || current!;
   const ring = new Map<string, CryptoKey>([[current!.keyId, current!.key]]);
   if (next) ring.set(next.keyId, next.key);
+  if (doc.metadataAuth) {
+    const valid = await verifyCryptoDocumentMetadata(doc, uid, ring);
+    if (!valid) {
+      throw new VaultCryptoError('corrupted', 'Crypto document metadata authentication failed');
+    }
+  }
   return { active, ring };
 }
 
@@ -552,14 +665,25 @@ export async function rewrapPasswordEnvelope(
       wrappedDekPassword: await wrapDek({ key, keyId: envelopes.keyId }, kek, uid, 'dek-password'),
     };
   };
-  const updated: StudioCryptoDocument = { ...doc, ...(await rewrap(doc)), updatedAt: now };
+  const updated: StudioCryptoDocument = {
+    ...doc,
+    ...(await rewrap(doc)),
+    generation: (doc.generation ?? 0) + 1,
+    updatedAt: now,
+  };
   if (doc.rotation) {
     updated.rotation = { ...doc.rotation, next: await rewrap(doc.rotation.next) };
   }
-  return updated;
+  const signingKeyId = updated.rotation?.next.keyId || updated.keyId;
+  const signingKey = keys.ring.get(signingKeyId) || keys.active.key;
+  return signCryptoDocumentMetadata(updated, uid, { key: signingKey, keyId: signingKeyId });
 }
 
-/** Prépare la réinitialisation de la phrase : nouvelle DEK, nouvelles enveloppes et clés croisées. */
+/**
+ * Prépare la réinitialisation de la phrase : nouvelle DEK, nouvelles enveloppes.
+ * - `mode: 'convenience'` (par défaut) : publie `wrappedNextDekByCurrent` pour permettre la reprise avec l'ancien secret.
+ * - `mode: 'revocation'` : révoque l'ancienne clé ; aucune enveloppe ouvrable par l'ancien secret n'est publiée.
+ */
 export async function prepareKeyRotation(options: {
   doc: StudioCryptoDocument;
   uid: string;
@@ -567,26 +691,34 @@ export async function prepareKeyRotation(options: {
   next: StudioDek;
   nextPhraseEntropy: Uint8Array;
   password?: string | null;
+  mode?: KeyRotationMode;
   now?: string;
 }): Promise<StudioCryptoDocument> {
   const { doc, uid, current, next, nextPhraseEntropy, password } = options;
+  const mode: KeyRotationMode = options.mode ?? 'convenience';
   assertCryptoDocument(doc);
   const now = options.now || new Date().toISOString();
-  return {
-    ...doc,
-    updatedAt: now,
-    rotation: {
-      startedAt: now,
-      next: await createKeyEnvelopes({
-        uid,
-        dek: next,
-        phraseEntropy: nextPhraseEntropy,
-        password,
-      }),
-      wrappedNextDekByCurrent: await wrapDek(next, current.key, uid, 'dek-cross'),
-      wrappedCurrentDekByNext: await wrapDek(current, next.key, uid, 'dek-cross'),
-    },
+  const rotation: StudioKeyRotation = {
+    mode,
+    startedAt: now,
+    next: await createKeyEnvelopes({
+      uid,
+      dek: next,
+      phraseEntropy: nextPhraseEntropy,
+      password,
+    }),
+    wrappedCurrentDekByNext: await wrapDek(current, next.key, uid, 'dek-cross'),
   };
+  if (mode === 'convenience') {
+    rotation.wrappedNextDekByCurrent = await wrapDek(next, current.key, uid, 'dek-cross');
+  }
+  const prepared: StudioCryptoDocument = {
+    ...doc,
+    generation: (doc.generation ?? 0) + 1,
+    updatedAt: now,
+    rotation,
+  };
+  return signCryptoDocumentMetadata(prepared, uid, next);
 }
 
 /** Termine la rotation : seules les nouvelles enveloppes subsistent. */
@@ -595,11 +727,13 @@ export function finalizeKeyRotation(
   now = new Date().toISOString()
 ): StudioCryptoDocument {
   if (!doc.rotation) return doc;
-  const { rotation, wrappedDekPassword: _p, ...rest } = doc;
+  const { rotation, wrappedDekPassword: _p, metadataAuth: _m, ...rest } = doc;
   void _p;
+  void _m;
   const next = rotation.next;
   const finalized: StudioCryptoDocument = {
     ...rest,
+    generation: (doc.generation ?? 0) + 1,
     keyId: next.keyId,
     kdf: next.kdf,
     wrappedDekPhrase: next.wrappedDekPhrase,
@@ -618,7 +752,13 @@ export function assertCryptoDocument(doc: unknown): asserts doc is StudioCryptoD
     !d.wrappedDekPhrase ||
     typeof d.wrappedDekPhrase.iv !== 'string' ||
     typeof d.wrappedDekPhrase.ct !== 'string' ||
-    !d.kdf?.phrase
+    !d.kdf?.phrase ||
+    typeof d.updatedAt !== 'string' ||
+    !Number.isFinite(Date.parse(d.updatedAt)) ||
+    (d.generation !== undefined &&
+      (typeof d.generation !== 'number' || !Number.isInteger(d.generation) || d.generation < 1)) ||
+    (d.metadataAuth !== undefined &&
+      (typeof d.metadataAuth?.iv !== 'string' || typeof d.metadataAuth?.ct !== 'string'))
   ) {
     throw new VaultCryptoError('corrupted', 'Invalid Studio crypto document');
   }
@@ -700,11 +840,14 @@ export async function decryptRecordString(
   ring: Map<string, CryptoKey>,
   uid: string,
   strictV2 = false,
-  context?: string
+  context?: string,
+  strictV3 = false
 ): Promise<DecryptedValue> {
   if (typeof value !== 'string' || !value) return { text: value, source: 'v3' };
   const isV3 = value.startsWith(RECORD_PREFIX_V3);
   if (isV3 || value.startsWith(RECORD_PREFIX)) {
+    // Une fois la migration ENCv3 achevée, les textes ENCv2 (non liés à un enregistrement) sont refusés.
+    if (!isV3 && strictV3) return { text: UNREADABLE_PLACEHOLDER, source: 'failed' };
     // Un texte v3 ne s'ouvre que dans l'enregistrement auquel il est lié
     if (isV3 && !context) return { text: UNREADABLE_PLACEHOLDER, source: 'failed' };
     const rest = value.slice((isV3 ? RECORD_PREFIX_V3 : RECORD_PREFIX).length);
@@ -874,6 +1017,8 @@ export interface RecordKeys {
   active: StudioDek;
   ring: Map<string, CryptoKey>;
   strictV2?: boolean;
+  strictV3?: boolean;
+  strictStylePrompt?: boolean;
 }
 
 export interface DecryptStats {
@@ -903,7 +1048,8 @@ function decryptingMapper(keys: RecordKeys, stats: DecryptStats, context?: strin
       keys.ring,
       keys.uid,
       Boolean(keys.strictV2),
-      context
+      context,
+      Boolean(keys.strictV3)
     );
     if (value) stats[res.source]++;
     if (
@@ -1138,7 +1284,11 @@ export async function decryptAnalysisFromStorage(
       return { value: null, stats };
     }
   }
-  // Enregistrement hérité en clair : compte comme 'plain' pour déclencher le rechiffrement
+  // Enregistrement hérité en clair : refusé en mode strict (après migration)
+  if (keys.strictV2 || keys.strictV3) {
+    stats.failed++;
+    return { value: null, stats };
+  }
   stats.plain++;
   const { userEmail: _e, userDisplayName: _d, ...cleanPlain } = stored;
   return {
@@ -1217,7 +1367,11 @@ export async function decryptLandmarkFromStorage(
       return { value: null, stats };
     }
   }
-  // Repère hérité en clair
+  // Repère hérité en clair : refusé en mode strict (après migration)
+  if (keys.strictV2 || keys.strictV3) {
+    stats.failed++;
+    return { value: null, stats };
+  }
   if (stored.location) {
     stats.plain++;
     return {
@@ -1235,4 +1389,41 @@ export async function decryptLandmarkFromStorage(
   }
   stats.failed++;
   return { value: null, stats };
+}
+
+// ---------------------------------------------------------------------------
+// Consigne de style (« Mon style », champ users.writingStylePrompt) : ENCv3 lié à users|<uid>
+// ---------------------------------------------------------------------------
+
+export async function encryptWritingStyleForStorage(
+  stylePrompt: string,
+  keys: RecordKeys
+): Promise<string> {
+  const bounded = stylePrompt.slice(0, 8000);
+  if (!bounded) return '';
+  return encryptingMapper(keys, recordContext('users', keys.uid))(bounded);
+}
+
+export async function decryptWritingStyleFromStorage(
+  stored: string,
+  keys: RecordKeys
+): Promise<{ value: string | null; stats: DecryptStats }> {
+  const stats = newStats();
+  if (!stored) return { value: null, stats };
+  // Tant que stylePromptEncryptedAt n'est pas posé, une valeur préexistante en clair est acceptée
+  // et comptée dans stats.plain pour être réécrite en ENCv3 ; une fois migrée, le clair et ENCv2 sont refusés.
+  const strict = Boolean(keys.strictStylePrompt);
+  const res = await decryptRecordString(
+    stored,
+    keys.ring,
+    keys.uid,
+    strict,
+    recordContext('users', keys.uid),
+    strict
+  );
+  if (stored) stats[res.source]++;
+  if ((res.source === 'v3' || res.source === 'v2') && res.keyId && res.keyId !== keys.active.keyId)
+    stats.staleKey++;
+  if (stats.failed > 0) return { value: null, stats };
+  return { value: res.text || null, stats };
 }

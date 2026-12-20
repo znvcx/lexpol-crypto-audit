@@ -21,6 +21,9 @@ LexPol applique un modèle **zero-knowledge** : le serveur (hébergé exclusivem
 **Limites assumées.**
 - Pour l'analyse juridique et la rédaction, l'IA doit lire un texte : le navigateur remplace d'abord les noms, plaques, lieux et dates par des alias (`deontologySanitizer.ts`, `entityAliases.ts`), puis le texte masqué est traité en Suisse, gardé au plus 15 minutes en mémoire vive et jamais écrit sur disque. Le résultat revient dans la note, chiffré sur l'appareil.
 - Quelques métadonnées restent lisibles par la base pour le tri, la rétention et les liens entre éléments (identifiants, références, dates, langue, lien entre une note et son analyse). L'identifiant de l'enregistrement et sa date d'échéance sont **liés cryptographiquement** au contenu (données associées AES-GCM) : les modifier rend le contenu indéchiffrable.
+- **Ordinateur quantique.** Le contenu du coffre est protégé par de la cryptographie symétrique (AES-256-GCM, PBKDF2, HKDF), sans RSA ni courbe elliptique : les attaques quantiques connues ne suffisent pas à l'ouvrir. Ce n'est ni une certification ni l'emploi d'un algorithme comme ML-KEM. La connexion TLS à lexpol.ch utilise encore un échange de clés classique (X25519, constaté en décembre 2026) : ce qui n'est pas chiffré de bout en bout (adresse e-mail, secret d'authentification, métadonnées, texte masqué envoyé à l'IA) n'a pas cette protection.
+- Un mot de passe faible reste le point le plus fragile : il ouvre l'une des enveloppes de la clé maîtresse.
+- Le code est servi par lexpol.ch : une version modifiée du site pourrait intercepter le mot de passe à la saisie. Le chiffrement protège contre une fuite de la base, pas contre une compromission du site lui-même.
 - Perte conjointe du mot de passe et de la phrase de récupération de 24 mots : personne, pas même LexPol, ne peut récupérer les données.
 
 ### Périmètre auditable dans ce dépôt
@@ -29,10 +32,11 @@ LexPol applique un modèle **zero-knowledge** : le serveur (hébergé exclusivem
 | :--- | :--- |
 | [`src/authKdf.ts`](./src/authKdf.ts) | **Secret d'authentification zero-knowledge** : dérivation PBKDF2-SHA256 (600 000 itérations) du secret `lpa1.` envoyé à la place du mot de passe, séparation de domaine avec la clé du coffre, validation du sel. Module partagé par le navigateur et le serveur (WebCrypto). |
 | [`server/authKdf.ts`](./server/authKdf.ts) | **Pré-connexion côté serveur** : sel du compte, et sel fictif déterministe (HMAC-SHA256) pour une adresse inconnue, afin de ne pas révéler l'existence des comptes. |
-| [`src/studioE2ee.ts`](./src/studioE2ee.ts) | **Chiffrement de bout en bout `ENCv3`** de tous les enregistrements synchronisés (`analyses`, `field_notes`, `dossiers`, `reformulations`, `landmarks`) en **AES-256-GCM** (WebCrypto, IV aléatoire de 96 bits par valeur, tag de 128 bits, format `ENCv3:<keyId>:<base64(IV, texte chiffré, tag)>`). Les données associées lient chaque texte chiffré au compte, à la clé, à la collection, à l'identifiant de l'enregistrement et à son échéance : un bloc copié dans un autre enregistrement ne se déchiffre plus. Clé maîtresse (DEK) aléatoire, enveloppée par le mot de passe (**PBKDF2-SHA256, 600 000 itérations**) et par la phrase de récupération **BIP-39 de 24 mots** (**HKDF-SHA256**). L'ancien format `ENCv2` reste lisible puis est réécrit en `ENCv3`. |
-| [`src/studioVault.ts`](./src/studioVault.ts) | **Orchestration du coffre** : création, déverrouillage, rotation de la phrase de récupération, rechiffrement par lots. Le mode strict (refus du texte en clair) et la date du dernier document de clés vu sont mémorisés sur l'appareil : un serveur ne peut ni désactiver ce mode ni rejouer un ancien document. |
+| [`src/studioE2ee.ts`](./src/studioE2ee.ts) | **Chiffrement de bout en bout `ENCv3`** de tous les enregistrements synchronisés (`analyses`, `field_notes`, `dossiers`, `reformulations`, `landmarks`) en **AES-256-GCM** (WebCrypto, IV aléatoire de 96 bits par valeur, tag de 128 bits, format `ENCv3:<keyId>:<base64(IV, texte chiffré, tag)>`). Les données associées lient chaque texte chiffré au compte, à la clé, à la collection, à l'identifiant de l'enregistrement et à son échéance : un bloc copié dans un autre enregistrement ne se déchiffre plus. Clé maîtresse (DEK) aléatoire, enveloppée par le mot de passe (**PBKDF2-SHA256, 600 000 itérations**) et par la phrase de récupération **BIP-39 de 24 mots** (**HKDF-SHA256**). L'ancien format `ENCv2` est lu puis réécrit en `ENCv3` ; une fois la migration du compte achevée, `ENCv2` et le texte en clair sont refusés. Un document de clés porte une génération et des métadonnées authentifiées (AES-GCM) ; le nombre d'itérations PBKDF2 est borné dans les deux sens. |
+| [`src/studioVault.ts`](./src/studioVault.ts) | **Orchestration du coffre** : création, déverrouillage, rotation de la phrase de récupération, rechiffrement par lots. Le mode strict (refus du texte en clair) et la génération du dernier document de clés authentifié sont mémorisés sur l'appareil : sur un appareil qui a déjà ouvert le coffre, un serveur ne peut ni désactiver ce mode ni rejouer un ancien document. |
+| [`src/studioVaultSession.ts`](./src/studioVaultSession.ts) | **Session du coffre** : clés gardées en mémoire vive seulement, état de verrouillage, oubli des clés au verrouillage. |
 | [`src/studioCrypto.ts`](./src/studioCrypto.ts) | **Coffre local (`LVv2:`)** : chiffrement automatique du `localStorage` par une clé AES-GCM non extractible conservée dans `IndexedDB`, créée de façon atomique (un second onglet ne peut pas l'écraser) ; données associées liées au compte et à la clé de stockage. |
-| [`src/webauthnVault.ts`](./src/webauthnVault.ts) | **Déverrouillage biométrique (WebAuthn / TouchID / FaceID / Windows Hello)** : protection de la DEK par l'authentificateur matériel de l'appareil, vérification de l'utilisateur obligatoire (`userVerification: 'required'`), extension `prf` (HKDF-SHA256). |
+| [`src/webauthnVault.ts`](./src/webauthnVault.ts) | **Déverrouillage biométrique (WebAuthn / TouchID / FaceID / Windows Hello)** : protection de la DEK par l'authentificateur matériel de l'appareil, vérification de l'utilisateur obligatoire (`userVerification: 'required'`), clé dérivée de l'extension `prf` (HKDF-SHA256). Sans `prf`, l'activation est refusée : il n'y a pas de mode de repli. |
 | [`src/localIdentities.ts`](./src/localIdentities.ts) | **Mode « Identités locales uniquement »** : séparation entre le récit (chiffré, avec alias `[PERSON_01]`, `[VEHICLE_01]`, `[PLACE]`) et la table de correspondance nominative, **purgée avant tout envoi réseau** et conservée uniquement dans le stockage local chiffré `LVv2:`. |
 | [`src/deontologySanitizer.ts`](./src/deontologySanitizer.ts) | **Pare-feu déontologique hors ligne** : détection et masquage dans le navigateur, sans appel réseau, des plaques suisses, numéros AVS (`756.xxxx.xxxx.xx`), IBAN, numéros de châssis, dates de naissance, références de procédure, tournures policières et couples prénom/nom courants en Suisse. |
 | [`src/entityAliases.ts`](./src/entityAliases.ts) | **Pseudonymisation par alias déterministes** (`[PERSON_01_NAME]`, `[VEHICLE_01_PLATE]`…) : l'IA raisonne sur les rôles procéduraux sans recevoir d'identité réelle (`realName` est exclu des requêtes). |
@@ -54,7 +58,7 @@ Tout le chiffrement et l'anonymisation s'exécutent dans votre navigateur *avant
 
 ### Vérification n° 2 — Chiffrement de bout en bout (`ENCv3:`) sur le réseau
 1. Dans **`F12` > `Network`**, filtrez sur `/pb/api/collections/`.
-2. Enregistrez une note, une analyse ou un repère cartographique.
+2. Enregistrez une note ou une analyse.
 3. Inspectez la charge utile de l'appel `POST` ou `PATCH` : les contenus sont des chaînes **`ENCv3:`** suivies de blocs base64 aléatoires ; aucun mot de votre texte ni coordonnée GPS n'y figure en clair.
 
 ### Vérification n° 3 — Aucune identité envoyée à l'IA (`/api/legal/`)
@@ -75,7 +79,7 @@ Tout le chiffrement et l'anonymisation s'exécutent dans votre navigateur *avant
 
 ## 3. Correspondance avec le code de l'application
 
-Les fichiers de ce dépôt sont des copies à l'identique des modules suivants du code source de LexPol.ch :
+Dernière synchronisation : **20 décembre 2026**. À cette date, les fichiers de ce dépôt sont des copies à l'identique des modules suivants du code source de LexPol.ch :
 
 - `src/authKdf.ts` ➔ `src/utils/authKdf.ts`
 - `server/authKdf.ts` ➔ `server/services/authKdf.ts`
@@ -88,11 +92,13 @@ Les fichiers de ce dépôt sont des copies à l'identique des modules suivants d
 - `src/localIdentities.ts` ➔ `src/services/localIdentities.ts`
 - `src/entityAliases.ts` ➔ `src/utils/entityAliases.ts`
 - `src/bip39English.ts` ➔ `src/utils/bip39English.ts`
+- `src/studioVaultSession.ts` ➔ `src/services/studioVaultSession.ts`
+- `src/escapeRegex.ts` ➔ `src/utils/escapeRegex.ts`
 - `tests/authKdf.test.ts` ➔ `server/utils/authKdf.test.ts`
 - `tests/studioE2ee.test.ts` ➔ `src/utils/studioE2ee.test.ts`
 - `tests/zeroKnowledgeSecurity.test.ts` ➔ `src/services/zeroKnowledgeSecurity.test.ts`
 
-Les chemins d'import sont ceux de l'application : ce dépôt sert à la lecture et à l'audit, il ne se compile pas seul.
+Les chemins d'import sont ceux de l'application : ce dépôt sert à la lecture et à l'audit, il ne se compile pas seul. Le module `studioCryptoLegacy.ts`, qui ne sert qu'à relire puis réécrire les données antérieures à octobre 2026 (`ENCv1`, protection faible), n'est pas inclus.
 
 ---
 

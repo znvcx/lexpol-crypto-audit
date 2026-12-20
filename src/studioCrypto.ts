@@ -22,6 +22,7 @@ import {
   LEGACY_DEVICE_SECRET_STORAGE_KEY,
 } from './studioCryptoLegacy';
 import {
+  canPersistDeviceKeys,
   deviceStoreAdd,
   deviceStoreDelete,
   deviceStoreDeletePrefix,
@@ -33,12 +34,43 @@ export const LOCAL_VAULT_PREFIX = 'LVv2:';
 export const LOCAL_VAULT_KEYS = [
   'lexpol_dossiers_v24m',
   'lexpol_field_notes_v1',
+  'lexpol_field_notes_pending_deletes_v1',
   'lexpol_studio_involved_entities',
   'lexpol_dossier_settings_v1',
   'lexpol_history_v1',
   'lexpol_saved_locations_v1',
   'lexpol_local_identities_v1',
+  'lexpol_recent_geo_searches',
 ] as const;
+
+/**
+ * Entrées pouvant contenir des données absentes du serveur (notes hors connexion non encore
+ * synchronisées, identités strictement locales) : jamais supprimées sans sauvegarde de quarantaine.
+ */
+const PRESERVED_ON_KEY_LOSS = new Set<string>([
+  'lexpol_field_notes_v1',
+  'lexpol_local_identities_v1',
+]);
+export const UNREADABLE_LOCAL_BACKUP_SUFFIX = '__unreadable_backup';
+export const LOCAL_VAULT_WARNING_EVENT = 'lexpol:local-vault-warning';
+
+let unreadableLocalNotesWarning = false;
+
+function notifyUnreadableLocalNotes(): void {
+  if (unreadableLocalNotesWarning) return;
+  unreadableLocalNotesWarning = true;
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(LOCAL_VAULT_WARNING_EVENT));
+  }
+}
+
+export function hasUnreadableLocalNotesWarning(): boolean {
+  return unreadableLocalNotesWarning;
+}
+
+export function dismissUnreadableLocalNotesWarning(): void {
+  unreadableLocalNotesWarning = false;
+}
 
 const ACTIVE_UID_STORAGE_KEY = '__lexpol_active_uid_v1';
 const DEVICE_LOCAL_KEY_ID = 'local-vault-key-v2';
@@ -80,7 +112,11 @@ function getDeviceKey(): Promise<CryptoKey> {
       // Écriture « seulement si absente » : si un autre onglet a créé la clé entre-temps, c'est la sienne
       // qui fait foi (sinon la dernière écrite gagnerait et le cache chiffré par l'autre deviendrait illisible).
       if (await deviceStoreAdd(DEVICE_LOCAL_KEY_ID, key)) return key;
-      return (await deviceStoreGet<CryptoKey>(DEVICE_LOCAL_KEY_ID)) ?? key;
+      const stored = await deviceStoreGet<CryptoKey>(DEVICE_LOCAL_KEY_ID);
+      if (!stored) {
+        throw new Error("Clé d'appareil introuvable après conflit d'insertion.");
+      }
+      return stored;
     })();
     deviceKeyPromise.catch(() => {
       deviceKeyPromise = null;
@@ -173,17 +209,27 @@ export function writeLocalVault(storageKey: string, value: unknown): Promise<voi
   if (!hasLocalStorage()) return Promise.resolve();
   const json = JSON.stringify(value);
   const previous = cache.get(storageKey);
+  let existingRaw: string | null = null;
+  try {
+    existingRaw = localStorage.getItem(storageKey);
+  } catch {
+    existingRaw = null;
+  }
   const entry: CacheEntry = {
     json,
-    stored: previous?.stored ?? null,
+    stored: previous?.stored ?? existingRaw,
     seq: (previous?.seq ?? 0) + 1,
     pending: (previous?.pending ?? 0) + 1,
   };
   cache.set(storageKey, entry);
   const seq = entry.seq;
   const gen = generation;
-  return encryptLocal(storageKey, json)
-    .then((ciphertext) => {
+  return canPersistDeviceKeys()
+    .then(async (canPersist) => {
+      // Si la clé d'appareil ne peut pas survivre au rechargement (IndexedDB indisponible),
+      // on conserve uniquement la copie mémoire de session sans écrire un blob LVv2 illisible.
+      if (!canPersist) return;
+      const ciphertext = await encryptLocal(storageKey, json);
       const current = cache.get(storageKey);
       if (gen !== generation || !current || current.seq !== seq) return;
       localStorage.setItem(storageKey, ciphertext);
@@ -213,7 +259,7 @@ export function removeLocalVault(storageKey: string): void {
  */
 export async function hydrateLocalVault(keys: readonly string[] = LOCAL_VAULT_KEYS): Promise<void> {
   if (!hasLocalStorage()) return;
-  let legacyRemaining = false;
+  const canPersist = await canPersistDeviceKeys();
   await Promise.all(
     keys.map(async (storageKey) => {
       let raw: string | null = null;
@@ -224,9 +270,24 @@ export async function hydrateLocalVault(keys: readonly string[] = LOCAL_VAULT_KE
       }
       if (!raw) return;
       if (raw.startsWith(LOCAL_VAULT_PREFIX)) {
+        if (!canPersist) {
+          // IndexedDB indisponible sur cet onglet : ne pas détruire le cache chiffré existant.
+          if (PRESERVED_ON_KEY_LOSS.has(storageKey)) notifyUnreadableLocalNotes();
+          return;
+        }
         const json = await decryptLocal(storageKey, raw);
         if (json === null) {
-          removeLocalVault(storageKey); // clé d'appareil perdue : le cache est irrécupérable
+          if (PRESERVED_ON_KEY_LOSS.has(storageKey)) {
+            try {
+              localStorage.setItem(`${storageKey}${UNREADABLE_LOCAL_BACKUP_SUFFIX}`, raw);
+            } catch {
+              // Quota dépassé : on laisse alors l'entrée en place plutôt que de la perdre sans trace.
+              notifyUnreadableLocalNotes();
+              return;
+            }
+            notifyUnreadableLocalNotes();
+          }
+          removeLocalVault(storageKey);
           return;
         }
         if (!cache.has(storageKey))
@@ -234,22 +295,29 @@ export async function hydrateLocalVault(keys: readonly string[] = LOCAL_VAULT_KE
         return;
       }
       // Lecture de compatibilité (point de retrait : voir studioCryptoLegacy.ts).
-      const json = isLegacyCiphertext(raw) ? await decryptLegacyLocalPayload(raw) : raw;
+      const isLegacy = isLegacyCiphertext(raw);
+      const json = isLegacy ? await decryptLegacyLocalPayload(raw) : raw;
       try {
         if (json === null) throw new Error('unreadable');
         await writeLocalVault(storageKey, JSON.parse(json));
       } catch {
-        if (isLegacyCiphertext(raw)) legacyRemaining = true;
-        else removeLocalVault(storageKey);
+        if (isLegacy && PRESERVED_ON_KEY_LOSS.has(storageKey)) {
+          try {
+            localStorage.setItem(`${storageKey}${UNREADABLE_LOCAL_BACKUP_SUFFIX}`, raw);
+          } catch {
+            notifyUnreadableLocalNotes();
+            return;
+          }
+          notifyUnreadableLocalNotes();
+        }
+        removeLocalVault(storageKey);
       }
     })
   );
-  if (!legacyRemaining) {
-    try {
-      localStorage.removeItem(LEGACY_DEVICE_SECRET_STORAGE_KEY);
-    } catch {
-      // ignore
-    }
+  try {
+    localStorage.removeItem(LEGACY_DEVICE_SECRET_STORAGE_KEY);
+  } catch {
+    // ignore
   }
 }
 
@@ -278,28 +346,45 @@ export function enforceUserSessionIsolation(currentUid: string | null | undefine
  * et les DEK mémorisées dans IndexedDB. Appelée à la déconnexion, à la suppression du compte
  * et au changement de compte. Les suppressions localStorage sont synchrones ; IndexedDB suit.
  */
-export function purgeSensitiveStudioStorage(): Promise<void> {
+export function purgeSensitiveStudioStorage(options?: {
+  preservePendingNotes?: boolean;
+}): Promise<void> {
+  const preservePending = Boolean(options?.preservePendingNotes);
   generation++;
   cache.clear();
-  deviceKeyPromise = null;
+  if (!preservePending) {
+    deviceKeyPromise = null;
+  }
+  unreadableLocalNotesWarning = false;
   clearLegacyKeyCache();
   if (hasLocalStorage()) {
     try {
-      for (const key of LOCAL_VAULT_KEYS) localStorage.removeItem(key);
-      localStorage.removeItem('lexpol_history_v1');
-      // Dernières adresses cherchées sur la carte (clé de SwissAddressSearch) : données de terrain.
-      localStorage.removeItem('lexpol_recent_geo_searches');
+      for (const key of LOCAL_VAULT_KEYS) {
+        if (
+          preservePending &&
+          (key === 'lexpol_field_notes_v1' || key === 'lexpol_field_notes_pending_deletes_v1')
+        ) {
+          continue;
+        }
+        localStorage.removeItem(key);
+        localStorage.removeItem(`${key}${UNREADABLE_LOCAL_BACKUP_SUFFIX}`);
+      }
+      if (!preservePending) {
+        localStorage.removeItem(ACTIVE_UID_STORAGE_KEY);
+      }
       localStorage.removeItem(LEGACY_DEVICE_SECRET_STORAGE_KEY);
-      localStorage.removeItem(ACTIVE_UID_STORAGE_KEY);
     } catch {
       // Non-blocking
     }
   }
-  return Promise.all([
-    deviceStoreDelete(DEVICE_LOCAL_KEY_ID),
+  const deletions: Promise<unknown>[] = [
     deviceStoreDeletePrefix(REMEMBERED_DEK_PREFIX),
     deviceStoreDeletePrefix('biometric:'),
-  ])
+  ];
+  if (!preservePending) {
+    deletions.push(deviceStoreDelete(DEVICE_LOCAL_KEY_ID));
+  }
+  return Promise.all(deletions)
     .then(() => undefined)
     .catch(() => undefined);
 }

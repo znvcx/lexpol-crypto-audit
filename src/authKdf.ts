@@ -15,7 +15,7 @@
  * comptes), ce qui garantit une dérivation identique des deux côtés.
  */
 
-/** Version du schéma de dérivation, renvoyée par /api/auth/prelogin (0 = ancien compte). */
+/** Version du schéma de dérivation, renvoyée par /api/auth/prelogin. */
 export const AUTH_KDF_VERSION = 1;
 export const AUTH_KDF_ITERATIONS = 600_000;
 /** Préfixe du secret envoyé au serveur : distingue un secret dérivé d'un mot de passe brut. */

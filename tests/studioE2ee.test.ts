@@ -6,6 +6,7 @@ import {
   PBKDF2_MIN_ITERATIONS,
   UNREADABLE_PLACEHOLDER,
   VaultCryptoError,
+  assertCryptoDocument,
   checkRecoveryPhraseInput,
   createCryptoDocument,
   decryptDossierFromStorage,
@@ -314,6 +315,47 @@ describe('Master key envelopes (users/{uid}/settings/crypto)', () => {
     ).toBe(dek.keyId);
   });
 
+  it('refuses a vault document whose updatedAt is not a valid date', async () => {
+    const dek = await generateDek();
+    const phrase = await generateRecoveryPhrase();
+    const doc = await createCryptoDocument({
+      uid: UID,
+      dek,
+      phraseEntropy: phrase.entropy,
+      password: null,
+    });
+    expect(() => assertCryptoDocument(doc)).not.toThrow();
+    expect(() => assertCryptoDocument({ ...doc, updatedAt: 'pas une date' })).toThrow();
+    expect(() => assertCryptoDocument({ ...doc, updatedAt: undefined })).toThrow();
+  });
+
+  it('refuses password KDF parameters above the iteration ceiling', async () => {
+    const dek = await generateDek();
+    const phrase = await generateRecoveryPhrase();
+    const doc = await createCryptoDocument({
+      uid: UID,
+      dek,
+      phraseEntropy: phrase.entropy,
+      password: null,
+    });
+    const inflated = {
+      ...doc,
+      kdf: {
+        ...doc.kdf,
+        password: {
+          name: 'PBKDF2' as const,
+          hash: 'SHA-256' as const,
+          iterations: 1e12,
+          salt: btoa('0123456789abcdef'),
+        },
+      },
+      wrappedDekPassword: doc.wrappedDekPhrase,
+    };
+    await expect(unlockCryptoDocument(inflated, UID, { password: PASSWORD })).rejects.toMatchObject(
+      { code: 'kdf-params' }
+    );
+  });
+
   it('refuses password KDF parameters below 600 000 iterations', async () => {
     const dek = await generateDek();
     const phrase = await generateRecoveryPhrase();
@@ -392,15 +434,15 @@ describe('Record encryption (AES-GCM, ENCv2)', () => {
       encrypted.tasks[0].title,
       encrypted.logs[0].content,
       encrypted.logs[0].authorName,
-      encrypted.reports[0].title,
-      encrypted.reports[0].text,
-      encrypted.reports[0].summary,
-      encrypted.reports[0].involvedEntities![0].realName,
+      encrypted.reports![0].title,
+      encrypted.reports![0].text,
+      encrypted.reports![0].summary,
+      encrypted.reports![0].involvedEntities![0].realName,
       encrypted.customFields![0].value,
     ];
     fields.forEach((f) => expect(f!.startsWith(RECORD_PREFIX_V3)).toBe(true));
     expect(JSON.stringify(encrypted)).not.toContain('Petrov');
-    expect(encrypted.reports[0].involvedEntities![0].alias).toBe('[ENTITY_01]');
+    expect(encrypted.reports![0].involvedEntities![0].alias).toBe('[ENTITY_01]');
     expect(encrypted.status).toBe('en_cours');
 
     const { value, stats } = await decryptDossierFromStorage(encrypted, keys);
@@ -661,6 +703,74 @@ describe('Recovery phrase reset (key rotation)', () => {
     },
     SLOW
   );
+
+  it(
+    'revocation rotation omits wrappedNextDekByCurrent and rejects the old secret immediately',
+    async () => {
+      const current = await generateDek();
+      const next = await generateDek();
+      const oldPhrase = await generateRecoveryPhrase();
+      const newPhrase = await generateRecoveryPhrase();
+      const doc = await createCryptoDocument({
+        uid: UID,
+        dek: current,
+        phraseEntropy: oldPhrase.entropy,
+        password: PASSWORD,
+      });
+
+      const revoked = await prepareKeyRotation({
+        doc,
+        uid: UID,
+        current,
+        next,
+        nextPhraseEntropy: newPhrase.entropy,
+        password: PASSWORD,
+        mode: 'revocation',
+      });
+
+      expect(revoked.rotation?.mode).toBe('revocation');
+      expect(revoked.rotation?.wrappedNextDekByCurrent).toBeUndefined();
+
+      await expect(
+        unlockCryptoDocument(revoked, UID, { phraseEntropy: oldPhrase.entropy })
+      ).rejects.toMatchObject({ code: 'wrong-secret' });
+
+      const unlockedByNew = await unlockCryptoDocument(revoked, UID, {
+        phraseEntropy: newPhrase.entropy,
+      });
+      expect(unlockedByNew.active.keyId).toBe(next.keyId);
+      expect(unlockedByNew.ring.has(current.keyId)).toBe(true);
+    },
+    SLOW
+  );
+
+  it(
+    'rejects a rolled-back crypto document whose updatedAt or generation was tampered with',
+    async () => {
+      const dek = await generateDek();
+      const phrase = await generateRecoveryPhrase();
+      const doc = await createCryptoDocument({
+        uid: UID,
+        dek,
+        phraseEntropy: phrase.entropy,
+        password: PASSWORD,
+        now: '2026-01-01T00:00:00.000Z',
+      });
+      expect(doc.generation).toBe(1);
+      expect(doc.metadataAuth).toBeDefined();
+
+      const tamperedDate = { ...doc, updatedAt: '2099-01-01T00:00:00.000Z' };
+      await expect(
+        unlockCryptoDocument(tamperedDate, UID, { phraseEntropy: phrase.entropy })
+      ).rejects.toMatchObject({ code: 'corrupted' });
+
+      const tamperedGen = { ...doc, generation: 2 };
+      await expect(
+        unlockCryptoDocument(tamperedGen, UID, { phraseEntropy: phrase.entropy })
+      ).rejects.toMatchObject({ code: 'corrupted' });
+    },
+    SLOW
+  );
 });
 
 describe('Record binding (ENCv3)', () => {
@@ -717,6 +827,50 @@ describe('Record binding (ENCv3)', () => {
     expect((await decryptRecordString(v3, ring, UID, false, 'dossiers|d2')).source).toBe('failed');
     expect((await decryptRecordString(v3, ring, UID, false, 'dossiers|d1')).text).toBe('texte');
   });
+
+  it('refuses ENCv2 once recordBindingMigratedAt (strictV3) is active', async () => {
+    const dek = await generateDek();
+    const v2 = await encryptRecordString('{"text":"ancien"}', dek, UID);
+    const strictKeys: RecordKeys = {
+      ...keysFor(dek, UID),
+      strictV2: true,
+      strictV3: true,
+    };
+    const stored = {
+      ...(await encryptFieldNoteForStorage(note('a', 'x'), strictKeys)),
+      payload: v2,
+    };
+    const { value, stats } = await decryptFieldNoteFromStorage(stored, strictKeys);
+    expect(value).toBeNull();
+    expect(stats.failed).toBe(1);
+  });
+
+  it('encrypts writingStylePrompt as ENCv3 bound to users|<uid> and migrates legacy plaintext', async () => {
+    const { encryptWritingStyleForStorage, decryptWritingStyleFromStorage } =
+      await import('./studioE2ee');
+    const dek = await generateDek();
+    const migratingKeys: RecordKeys = { ...keysFor(dek, UID), strictV2: true, strictV3: true };
+    const fromPlain = await decryptWritingStyleFromStorage('Style sobre et factuel', migratingKeys);
+    expect(fromPlain.value).toBe('Style sobre et factuel');
+    expect(needsReencryption(fromPlain.stats)).toBe(true);
+
+    const encrypted = await encryptWritingStyleForStorage('Style sobre et factuel', migratingKeys);
+    expect(encrypted.startsWith(RECORD_PREFIX_V3)).toBe(true);
+
+    const strictKeys: RecordKeys = { ...migratingKeys, strictStylePrompt: true };
+    const decrypted = await decryptWritingStyleFromStorage(encrypted, strictKeys);
+    expect(decrypted.value).toBe('Style sobre et factuel');
+    expect(needsReencryption(decrypted.stats)).toBe(false);
+
+    // Plaintext and ENCv2 are rejected once stylePromptEncryptedAt is set, and another uid cannot read it.
+    expect((await decryptWritingStyleFromStorage('Clair injecté', strictKeys)).stats.failed).toBe(
+      1
+    );
+    const v2 = await encryptRecordString('Ancien v2', dek, UID);
+    expect((await decryptWritingStyleFromStorage(v2, strictKeys)).stats.failed).toBe(1);
+    const otherUidKeys: RecordKeys = { ...keysFor(dek, 'uid_other'), strictStylePrompt: true };
+    expect((await decryptWritingStyleFromStorage(encrypted, otherUidKeys)).stats.failed).toBe(1);
+  });
 });
 
 describe('Key derivation parameters', () => {
@@ -727,5 +881,39 @@ describe('Key derivation parameters', () => {
     await expect(derivePhraseKek(entropy, { ...params, info: 'autre' })).rejects.toThrow();
     await expect(derivePhraseKek(entropy, { ...params, salt: 'AAAA' })).rejects.toThrow();
     await expect(derivePhraseKek(entropy, params)).resolves.toBeDefined();
+  });
+});
+
+describe('Strict mode rejection for plaintext analyses and landmarks (#227)', () => {
+  it('rejects analyses and landmarks without encrypted payload when strict mode is enabled', async () => {
+    const { decryptAnalysisFromStorage, decryptLandmarkFromStorage } = await import('./studioE2ee');
+    const dek = await generateDek();
+    const strictKeys: RecordKeys = { ...keysFor(dek, UID), strictV2: true, strictV3: true };
+
+    const plainAnalysis = {
+      id: 'an_1',
+      userId: UID,
+      timestamp: Date.now(),
+      createdAt: new Date().toISOString(),
+      expiresAt: Date.now() + 60_000,
+      language: 'fr' as const,
+      situation: 'Situation en clair',
+      data: { summary: 'Résumé' } as any,
+      isPro: false,
+    };
+    const anRes = await decryptAnalysisFromStorage(plainAnalysis, strictKeys);
+    expect(anRes.value).toBeNull();
+    expect(anRes.stats.failed).toBe(1);
+
+    const plainLandmark = {
+      id: 'lm_1',
+      userId: UID,
+      timestamp: Date.now(),
+      title: 'Poste',
+      location: { lat: 46.2, lng: 6.1, label: 'Genève' },
+    };
+    const lmRes = await decryptLandmarkFromStorage(plainLandmark, strictKeys);
+    expect(lmRes.value).toBeNull();
+    expect(lmRes.stats.failed).toBe(1);
   });
 });

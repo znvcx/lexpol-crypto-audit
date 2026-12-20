@@ -6,7 +6,14 @@
  * que des enveloppes chiffrées et des paramètres publics. La phrase de récupération et le mot de
  * passe ne quittent jamais l'appareil et ne sont conservés que le temps d'un appel.
  */
-import { AuthError, AuthUser, auth, verifyCurrentPassword } from './pocketbase';
+import {
+  AuthError,
+  AuthUser,
+  auth,
+  readRawUserWritingStyle,
+  verifyCurrentPassword,
+  writeRawUserWritingStyle,
+} from './pocketbase';
 import {
   createUserSetting,
   deleteDocument,
@@ -35,22 +42,27 @@ import {
   decryptFieldNoteFromStorage,
   decryptLandmarkFromStorage,
   decryptReformulationFromStorage,
+  decryptWritingStyleFromStorage,
   encryptAnalysisForStorage,
   encryptDossierForStorage,
   encryptFieldNoteForStorage,
   encryptLandmarkForStorage,
   encryptReformulationForStorage,
+  encryptWritingStyleForStorage,
   finalizeKeyRotation,
   generateDek,
   generateRecoveryPhrase,
+  KeyRotationMode,
   mnemonicToEntropy,
   needsReencryption,
   pickConfirmationPositions,
   prepareKeyRotation,
   rewrapPasswordEnvelope,
+  signCryptoDocumentMetadata,
   unlockCryptoDocument,
   unwrapDek,
   unwrapDekFromDevice,
+  verifyCryptoDocumentMetadata,
   wrapDekForDevice,
 } from '../utils/studioE2ee';
 import { REMEMBERED_DEK_PREFIX, purgeSensitiveStudioStorage } from '../utils/studioCrypto';
@@ -85,6 +97,9 @@ export type StudioVaultErrorCode =
   | 'no-vault'
   | 'locked'
   | 'password-required'
+  | 'biometric-expired'
+  | 'biometric-cancelled'
+  | 'biometric-failed'
   | 'network'
   | 'unknown';
 
@@ -105,7 +120,12 @@ const VAULT_PIN_PREFIX = 'vault-pin:';
 
 let currentDoc: StudioCryptoDocument | null = null;
 let initToken = 0;
+let sessionGeneration = 0;
 let authListenerStarted = false;
+
+function isSessionCurrent(gen: number, uid: string): boolean {
+  return gen === sessionGeneration && getStudioVaultState().uid === uid;
+}
 
 function rememberKey(uid: string): string {
   return `${REMEMBERED_DEK_PREFIX}${uid}`;
@@ -156,14 +176,21 @@ async function verifyAccountPassword(user: AuthUser, password: string): Promise<
 interface VaultPin {
   strict: boolean;
   legacyMigratedAt?: string;
+  strictV3?: boolean;
+  recordBindingMigratedAt?: string;
+  strictStylePrompt?: boolean;
+  stylePromptEncryptedAt?: string;
   updatedAt: string;
+  /** Dernière génération authentifiée par `metadataAuth` (protège contre le rejeu avec date falsifiée). */
+  lastAuthenticatedGeneration?: number;
+  hasAuthenticatedDoc?: boolean;
 }
 
 function pinKey(uid: string): string {
   return `${VAULT_PIN_PREFIX}${uid}`;
 }
 
-async function applyVaultPin(
+export async function applyVaultPin(
   uid: string,
   doc: StudioCryptoDocument
 ): Promise<StudioCryptoDocument> {
@@ -175,31 +202,99 @@ async function applyVaultPin(
   }
   let result = doc;
   if (pin) {
+    if (pin.hasAuthenticatedDoc && !doc.metadataAuth) {
+      throw new VaultCryptoError('corrupted', 'Missing metadata authentication on crypto document');
+    }
+    if (
+      pin.lastAuthenticatedGeneration !== undefined &&
+      (doc.generation ?? 0) < pin.lastAuthenticatedGeneration
+    ) {
+      throw new VaultCryptoError(
+        'corrupted',
+        'Crypto document generation older than the last authenticated one'
+      );
+    }
     if (Date.parse(doc.updatedAt) < Date.parse(pin.updatedAt)) {
       throw new VaultCryptoError('corrupted', 'Crypto document older than the last one seen');
     }
+    const patch: Partial<StudioCryptoDocument> = {};
     if (pin.strict && !doc.legacyMigratedAt) {
-      result = { ...doc, legacyMigratedAt: pin.legacyMigratedAt || pin.updatedAt };
+      patch.legacyMigratedAt = pin.legacyMigratedAt || pin.updatedAt;
+    }
+    if (pin.strictV3 && !doc.recordBindingMigratedAt) {
+      patch.recordBindingMigratedAt = pin.recordBindingMigratedAt || pin.updatedAt;
+    }
+    if (pin.strictStylePrompt && !doc.stylePromptEncryptedAt) {
+      patch.stylePromptEncryptedAt = pin.stylePromptEncryptedAt || pin.updatedAt;
+    }
+    if (Object.keys(patch).length > 0) {
+      result = { ...doc, ...patch };
     }
   }
-  await rememberVaultPin(uid, result);
+  await rememberVaultPin(uid, result, false);
   return result;
 }
 
-async function rememberVaultPin(uid: string, doc: StudioCryptoDocument): Promise<void> {
+async function rememberVaultPin(
+  uid: string,
+  doc: StudioCryptoDocument,
+  authenticated: boolean
+): Promise<void> {
   try {
     const previous = await deviceStoreGet<VaultPin>(pinKey(uid));
+    const docGen = doc.generation ?? 0;
+    const prevAuthGen = previous?.lastAuthenticatedGeneration ?? 0;
+    const nextAuthGen =
+      authenticated && doc.metadataAuth ? Math.max(prevAuthGen, docGen) : previous?.lastAuthenticatedGeneration;
     const next: VaultPin = {
       strict: Boolean(previous?.strict || doc.legacyMigratedAt),
       legacyMigratedAt: previous?.legacyMigratedAt || doc.legacyMigratedAt,
+      strictV3: Boolean(previous?.strictV3 || doc.recordBindingMigratedAt),
+      recordBindingMigratedAt: previous?.recordBindingMigratedAt || doc.recordBindingMigratedAt,
+      strictStylePrompt: Boolean(previous?.strictStylePrompt || doc.stylePromptEncryptedAt),
+      stylePromptEncryptedAt: previous?.stylePromptEncryptedAt || doc.stylePromptEncryptedAt,
       updatedAt:
         previous && Date.parse(previous.updatedAt) > Date.parse(doc.updatedAt)
           ? previous.updatedAt
           : doc.updatedAt,
+      ...(nextAuthGen !== undefined ? { lastAuthenticatedGeneration: nextAuthGen } : {}),
+      hasAuthenticatedDoc: Boolean(previous?.hasAuthenticatedDoc || (authenticated && doc.metadataAuth)),
     };
     await deviceStoreSet(pinKey(uid), next);
   } catch {
     // Sans IndexedDB, la protection se limite à la session en cours.
+  }
+}
+
+export async function verifyAndPinUnlockedDoc(
+  uid: string,
+  doc: StudioCryptoDocument,
+  ring: Map<string, CryptoKey>
+): Promise<void> {
+  let pin: VaultPin | undefined;
+  try {
+    pin = await deviceStoreGet<VaultPin>(pinKey(uid));
+  } catch {
+    pin = undefined;
+  }
+  if (pin?.hasAuthenticatedDoc && !doc.metadataAuth) {
+    throw new VaultCryptoError('corrupted', 'Missing metadata authentication on crypto document');
+  }
+  if (doc.metadataAuth) {
+    const valid = await verifyCryptoDocumentMetadata(doc, uid, ring);
+    if (!valid) {
+      throw new VaultCryptoError('corrupted', 'Crypto document metadata authentication failed');
+    }
+    if (
+      pin?.lastAuthenticatedGeneration !== undefined &&
+      (doc.generation ?? 0) < pin.lastAuthenticatedGeneration
+    ) {
+      throw new VaultCryptoError(
+        'corrupted',
+        'Crypto document generation older than the last authenticated one'
+      );
+    }
+    await rememberVaultPin(uid, doc, true);
   }
 }
 
@@ -213,11 +308,27 @@ async function readCryptoDoc(uid: string): Promise<StudioCryptoDocument | null> 
 async function writeCryptoDoc(uid: string, data: StudioCryptoDocument): Promise<void> {
   await setUserSetting(uid, CRYPTO_SETTING_KEY, cleanStoredObject(data as any));
   currentDoc = data;
-  await rememberVaultPin(uid, data);
+  await rememberVaultPin(uid, data, Boolean(data.metadataAuth));
+}
+
+function publishSessionKeys(
+  uid: string,
+  active: StudioDek,
+  ring: Map<string, CryptoKey>,
+  doc: StudioCryptoDocument | null
+): void {
+  setSessionKeys(
+    uid,
+    active,
+    ring,
+    Boolean(doc?.legacyMigratedAt),
+    Boolean(doc?.recordBindingMigratedAt),
+    Boolean(doc?.stylePromptEncryptedAt)
+  );
 }
 
 function publishUnlocked(uid: string, unlocked: UnlockedKeys, doc: StudioCryptoDocument): void {
-  setSessionKeys(uid, unlocked.active, unlocked.ring, Boolean(doc.legacyMigratedAt));
+  publishSessionKeys(uid, unlocked.active, unlocked.ring, doc);
   currentDoc = doc;
   setStudioVaultState({
     status: 'unlocked',
@@ -240,6 +351,7 @@ export async function initStudioVaultForUser(user: AuthUser | null): Promise<voi
     return;
   }
   if (previousUid === user.uid && getStudioVaultState().status === 'unlocked') return;
+  const gen = ++sessionGeneration;
 
   currentDoc = null;
   wipeDraft(setupDraft);
@@ -279,13 +391,16 @@ export async function initStudioVaultForUser(user: AuthUser | null): Promise<voi
       try {
         const dek = await unwrapDekFromDevice(remembered, user.uid, Boolean(cryptoDoc.rotation));
         const unlocked = await expandRememberedKey(cryptoDoc, user.uid, dek);
-        if (token !== initToken) return;
+        await verifyAndPinUnlockedDoc(user.uid, cryptoDoc, unlocked.ring);
+        if (token !== initToken || !isSessionCurrent(gen, user.uid)) return;
         setStudioVaultState({ rememberDevice: true });
         publishUnlocked(user.uid, unlocked, cryptoDoc);
         void runPostUnlockMaintenance();
         return;
       } catch {
-        await deviceStoreDelete(rememberKey(user.uid));
+        if (token === initToken && gen === sessionGeneration) {
+          await deviceStoreDelete(rememberKey(user.uid));
+        }
       }
     }
     setStudioVaultState({ status: 'locked' });
@@ -307,6 +422,9 @@ async function expandRememberedKey(
   const ring = new Map([[dek.keyId, dek.key]]);
   if (cryptoDoc.rotation) {
     if (dek.keyId === cryptoDoc.keyId) {
+      if (!cryptoDoc.rotation.wrappedNextDekByCurrent) {
+        throw new StudioVaultError('wrong-phrase');
+      }
       const next = await unwrapDek(
         cryptoDoc.rotation.wrappedNextDekByCurrent,
         dek.key,
@@ -477,6 +595,7 @@ export async function unlockStudioVaultWithPassword(
   options: { rememberDevice?: boolean } = {}
 ): Promise<void> {
   const user = requireUser();
+  const gen = sessionGeneration;
   const cryptoDoc = await ensureDoc(user.uid);
   let unlocked: UnlockedKeys;
   try {
@@ -484,8 +603,11 @@ export async function unlockStudioVaultWithPassword(
   } catch {
     throw new StudioVaultError('wrong-password');
   }
+  if (!isSessionCurrent(gen, user.uid)) throw new StudioVaultError('locked');
+  await verifyAndPinUnlockedDoc(user.uid, cryptoDoc, unlocked.ring);
   publishUnlocked(user.uid, unlocked, cryptoDoc);
   await setStudioVaultRememberDevice(Boolean(options.rememberDevice));
+  if (!isSessionCurrent(gen, user.uid)) return;
   void runPostUnlockMaintenance();
 }
 
@@ -498,6 +620,7 @@ export async function unlockStudioVaultWithPhrase(
   options: { rememberDevice?: boolean; newPassword?: string } = {}
 ): Promise<void> {
   const user = requireUser();
+  const gen = sessionGeneration;
   const check = await checkRecoveryPhraseInput(phraseInput);
   if (!check.ok) throw new StudioVaultError('invalid-phrase');
   const cryptoDoc = await ensureDoc(user.uid);
@@ -514,11 +637,16 @@ export async function unlockStudioVaultWithPhrase(
   let finalDoc = cryptoDoc;
   if (options.newPassword && isPasswordAccount(user)) {
     await verifyAccountPassword(user, options.newPassword);
+    if (!isSessionCurrent(gen, user.uid)) throw new StudioVaultError('locked');
     finalDoc = await rewrapPasswordEnvelope(cryptoDoc, user.uid, unlocked, options.newPassword);
+    if (!isSessionCurrent(gen, user.uid)) throw new StudioVaultError('locked');
     await writeCryptoDoc(user.uid, finalDoc);
   }
+  if (!isSessionCurrent(gen, user.uid)) throw new StudioVaultError('locked');
+  await verifyAndPinUnlockedDoc(user.uid, finalDoc, unlocked.ring);
   publishUnlocked(user.uid, unlocked, finalDoc);
   await setStudioVaultRememberDevice(Boolean(options.rememberDevice));
+  if (!isSessionCurrent(gen, user.uid)) return;
   void runPostUnlockMaintenance();
 }
 
@@ -534,6 +662,7 @@ export async function tryUnlockAfterPasswordSignIn(
   user: AuthUser,
   password: string
 ): Promise<SilentUnlockResult> {
+  const gen = sessionGeneration;
   try {
     if (getRecordKeys(user.uid)) return 'already-unlocked';
     const cryptoDoc =
@@ -544,6 +673,11 @@ export async function tryUnlockAfterPasswordSignIn(
     if (!cryptoDoc.wrappedDekPassword) return 'password-mismatch';
     try {
       const unlocked = await unlockCryptoDocument(cryptoDoc, user.uid, { password });
+      const activeUid = getStudioVaultState().uid;
+      if (gen !== sessionGeneration || (activeUid !== null && activeUid !== user.uid)) {
+        return 'failed';
+      }
+      await verifyAndPinUnlockedDoc(user.uid, cryptoDoc, unlocked.ring);
       initToken++; // l'initialisation en cours ne doit pas reverrouiller la session
       setStudioVaultState({ uid: user.uid, isPasswordAccount: true });
       publishUnlocked(user.uid, unlocked, cryptoDoc);
@@ -599,24 +733,34 @@ export async function rewrapStudioVaultAfterPasswordChange(
 // ---------------------------------------------------------------------------
 
 export async function setStudioVaultRememberDevice(enabled: boolean): Promise<void> {
+  const gen = sessionGeneration;
   const uid = getStudioVaultState().uid;
   if (!uid) return;
   const keys = getRecordKeys(uid);
   if (enabled && keys) {
-    await deviceStoreSet(rememberKey(uid), await wrapDekForDevice(keys.active, uid));
+    const wrapped = await wrapDekForDevice(keys.active, uid);
+    if (!isSessionCurrent(gen, uid) || !getRecordKeys(uid)) return;
+    await deviceStoreSet(rememberKey(uid), wrapped);
+    if (!isSessionCurrent(gen, uid) || !getRecordKeys(uid)) {
+      await deviceStoreDelete(rememberKey(uid)).catch(() => undefined);
+      return;
+    }
     setStudioVaultState({ rememberDevice: true });
   } else {
     await deviceStoreDelete(rememberKey(uid));
-    setStudioVaultState({ rememberDevice: false });
+    if (isSessionCurrent(gen, uid)) {
+      setStudioVaultState({ rememberDevice: false });
+    }
   }
 }
 
 /** Verrouillage manuel : oublie la DEK en mémoire et sur l'appareil (conserve l'enrôlement biométrique WebAuthn s'il est configuré). */
 export async function lockStudioVault(): Promise<void> {
+  sessionGeneration++;
   const uid = getStudioVaultState().uid;
-  if (uid) await deviceStoreDelete(rememberKey(uid));
   setStudioVaultState({ rememberDevice: false });
   lockStudioSession(getStudioVaultState().status === 'signed-out' ? 'signed-out' : 'locked');
+  if (uid) await deviceStoreDelete(rememberKey(uid));
 }
 
 // ---------------------------------------------------------------------------
@@ -640,14 +784,27 @@ export async function setStudioVaultBiometricUnlock(enabled: boolean): Promise<b
 /** Déverrouille le coffre E2EE par empreinte digitale / FaceID / Windows Hello sur cet appareil. */
 export async function unlockStudioVaultWithBiometrics(): Promise<void> {
   const user = requireUser();
+  const gen = sessionGeneration;
   const cryptoDoc = await ensureDoc(user.uid);
   let unlocked: UnlockedKeys;
   try {
     const dek = await unlockDekWithBiometrics(user.uid, Boolean(cryptoDoc.rotation));
     unlocked = await expandRememberedKey(cryptoDoc, user.uid, dek);
-  } catch {
-    throw new StudioVaultError('wrong-password');
+  } catch (err) {
+    if (err instanceof StudioVaultError && err.code === 'wrong-phrase') {
+      // L'enrôlement biométrique porte un ancien keyId (phrase réinitialisée sur un autre appareil).
+      await removeBiometricVaultUnlock(user.uid).catch(() => undefined);
+      throw new StudioVaultError('biometric-expired');
+    }
+    const msg = err instanceof Error ? err.message : '';
+    const name = (err as { name?: string } | null)?.name || '';
+    if (msg === 'BIOMETRIC_CANCELLED' || name === 'NotAllowedError' || name === 'AbortError') {
+      throw new StudioVaultError('biometric-cancelled');
+    }
+    throw new StudioVaultError('biometric-failed');
   }
+  if (!isSessionCurrent(gen, user.uid)) throw new StudioVaultError('locked');
+  await verifyAndPinUnlockedDoc(user.uid, cryptoDoc, unlocked.ring);
   publishUnlocked(user.uid, unlocked, cryptoDoc);
   void runPostUnlockMaintenance();
 }
@@ -655,6 +812,7 @@ export async function unlockStudioVaultWithBiometrics(): Promise<void> {
 /** Déconnexion : verrouille la session (les caches et IndexedDB sont purgés par purgeSensitiveStudioStorage). */
 export function lockStudioVaultOnSignOut(): void {
   initToken++;
+  sessionGeneration++;
   currentDoc = null;
   wipeDraft(setupDraft);
   wipeDraft(rotationDraft);
@@ -745,13 +903,15 @@ export async function reencryptStudioRecords(
   kind: 'migration' | 'rotation'
 ): Promise<ReencryptResult> {
   const uid = keys.uid;
-  const [dossierDocs, noteDocs, reformulationDocs, analysisDocs, landmarkDocs] = await Promise.all([
-    listDocuments('dossiers', { ownerId: uid }),
-    listDocuments('field_notes', { ownerId: uid }),
-    listDocuments('reformulations', { ownerId: uid }),
-    listDocuments('analyses', { ownerId: uid }),
-    listDocuments('landmarks', { ownerId: uid }),
-  ]);
+  const [dossierDocs, noteDocs, reformulationDocs, analysisDocs, landmarkDocs, rawStyle] =
+    await Promise.all([
+      listDocuments('dossiers', { ownerId: uid }),
+      listDocuments('field_notes', { ownerId: uid }),
+      listDocuments('reformulations', { ownerId: uid }),
+      listDocuments('analyses', { ownerId: uid }),
+      listDocuments('landmarks', { ownerId: uid }),
+      readRawUserWritingStyle(uid),
+    ]);
   const all: Array<{ id: string; data: unknown; kind: RecordKind }> = [
     ...dossierDocs.map((d) => ({ id: d.id, data: d.data, kind: 'dossier' as const })),
     ...noteDocs.map((d) => ({ id: d.id, data: d.data, kind: 'note' as const })),
@@ -759,7 +919,8 @@ export async function reencryptStudioRecords(
     ...analysisDocs.map((d) => ({ id: d.id, data: d.data, kind: 'analysis' as const })),
     ...landmarkDocs.map((d) => ({ id: d.id, data: d.data, kind: 'landmark' as const })),
   ];
-  const progress = { kind, done: 0, total: all.length, skipped: 0, running: true };
+  const totalItems = all.length + (rawStyle ? 1 : 0);
+  const progress = { kind, done: 0, total: totalItems, skipped: 0, running: true };
   setStudioVaultState({ progress: { ...progress } });
 
   // Premier passage, hors transaction : repérer les enregistrements à réécrire.
@@ -768,6 +929,13 @@ export async function reencryptStudioRecords(
     const outcome = await reencryptRecord(item.data, item.kind, keys);
     if (outcome === 'skip') progress.skipped++;
     else if (outcome !== 'keep') candidates.push(item);
+    else progress.done++;
+  }
+  let rewriteStylePrompt = false;
+  if (rawStyle) {
+    const { value, stats } = await decryptWritingStyleFromStorage(rawStyle, keys);
+    if (!value || stats.failed > 0) progress.skipped++;
+    else if (needsReencryption(stats)) rewriteStylePrompt = true;
     else progress.done++;
   }
   setStudioVaultState({ progress: { ...progress } });
@@ -789,8 +957,31 @@ export async function reencryptStudioRecords(
     progress.done += chunk.length;
     setStudioVaultState({ progress: { ...progress } });
   }
+  if (rewriteStylePrompt) {
+    const freshStyle = await readRawUserWritingStyle(uid);
+    if (freshStyle) {
+      const { value, stats } = await decryptWritingStyleFromStorage(freshStyle, keys);
+      if (!value || stats.failed > 0) {
+        progress.skipped++;
+      } else if (needsReencryption(stats)) {
+        const encrypted = await encryptWritingStyleForStorage(value, keys);
+        const saved = await writeRawUserWritingStyle(uid, encrypted);
+        if (saved) {
+          rewritten++;
+          progress.done++;
+        } else {
+          progress.skipped++;
+        }
+      } else {
+        progress.done++;
+      }
+    } else {
+      progress.done++;
+    }
+    setStudioVaultState({ progress: { ...progress } });
+  }
   setStudioVaultState({ progress: { ...progress, running: false } });
-  return { rewritten, skipped: progress.skipped, total: all.length };
+  return { rewritten, skipped: progress.skipped, total: totalItems };
 }
 
 /** Après chaque déverrouillage : reprend une rotation interrompue, puis migre l'ancien schéma. */
@@ -806,18 +997,28 @@ export function runPostUnlockMaintenance(): Promise<void> {
       }
       if (
         !currentDoc.legacyMigratedAt ||
-        !currentDoc.stylePromptMigratedAt ||
+        !currentDoc.stylePromptEncryptedAt ||
         !currentDoc.recordBindingMigratedAt
       ) {
         const result = await reencryptStudioRecords(keys, 'migration');
-        if (result.skipped === 0 && getRecordKeys(keys.uid)) {
+        const activeKeys = getRecordKeys(keys.uid);
+        if (result.skipped === 0 && activeKeys && currentDoc) {
           const nowIso = new Date().toISOString();
-          await writeCryptoDoc(keys.uid, {
-            ...currentDoc,
-            legacyMigratedAt: currentDoc.legacyMigratedAt || nowIso,
-            stylePromptMigratedAt: nowIso,
-            recordBindingMigratedAt: nowIso,
-          });
+          const migrated: StudioCryptoDocument = await signCryptoDocumentMetadata(
+            {
+              ...currentDoc,
+              generation: (currentDoc.generation ?? 0) + 1,
+              legacyMigratedAt: currentDoc.legacyMigratedAt || nowIso,
+              stylePromptMigratedAt: currentDoc.stylePromptMigratedAt || nowIso,
+              stylePromptEncryptedAt: currentDoc.stylePromptEncryptedAt || nowIso,
+              recordBindingMigratedAt: currentDoc.recordBindingMigratedAt || nowIso,
+              updatedAt: nowIso,
+            },
+            keys.uid,
+            activeKeys.active
+          );
+          await writeCryptoDoc(keys.uid, migrated);
+          publishSessionKeys(keys.uid, activeKeys.active, activeKeys.ring, migrated);
         }
       }
     } catch (err) {
@@ -838,25 +1039,29 @@ async function completeKeyRotation(keys: RecordKeys): Promise<ReencryptResult> {
   // A skipped record may still hold readable fields under the old key: finalizing would drop that
   // key and lose them. Keep both keys (rotation pending) until every record has been rewritten.
   if (result.skipped > 0) return result;
-  const finalized = finalizeKeyRotation({
-    ...currentDoc,
-    legacyMigratedAt: currentDoc.legacyMigratedAt || new Date().toISOString(),
-    stylePromptMigratedAt: currentDoc.stylePromptMigratedAt || new Date().toISOString(),
-    recordBindingMigratedAt: currentDoc.recordBindingMigratedAt || new Date().toISOString(),
-  });
+  const nowIso = new Date().toISOString();
+  const finalized = await signCryptoDocumentMetadata(
+    finalizeKeyRotation({
+      ...currentDoc,
+      legacyMigratedAt: currentDoc.legacyMigratedAt || nowIso,
+      stylePromptMigratedAt: currentDoc.stylePromptMigratedAt || nowIso,
+      stylePromptEncryptedAt: currentDoc.stylePromptEncryptedAt || nowIso,
+      recordBindingMigratedAt: currentDoc.recordBindingMigratedAt || nowIso,
+    }),
+    keys.uid,
+    keys.active
+  );
   await writeCryptoDoc(keys.uid, finalized);
   const active = keys.active;
-  setSessionKeys(
-    keys.uid,
-    active,
-    new Map([[active.keyId, active.key]]),
-    Boolean(finalized.legacyMigratedAt)
-  );
+  publishSessionKeys(keys.uid, active, new Map([[active.keyId, active.key]]), finalized);
   setStudioVaultState({
     rotationPending: false,
     hasPasswordEnvelope: Boolean(finalized.wrappedDekPassword),
   });
   if (getStudioVaultState().rememberDevice) await setStudioVaultRememberDevice(true);
+  // L'enrôlement biométrique garde l'ancien keyId et ne peut pas être réenrôlé sans geste WebAuthn :
+  // on le retire pour éviter qu'il reste affiché comme actif après la rotation.
+  await removeBiometricVaultUnlock(keys.uid).catch(() => undefined);
   return result;
 }
 
@@ -878,13 +1083,15 @@ export function cancelRecoveryPhraseRotation(): void {
 
 /**
  * Étape 2, après confirmation des 3 mots :
- * 1. écrit les nouvelles enveloppes à côté des actuelles, avec les deux clés croisées
- *    (l'ancien comme le nouveau secret ouvrent le coffre pendant l'opération) ;
+ * 1. écrit les nouvelles enveloppes à côté des actuelles :
+ *    - `mode: 'convenience'` (par défaut) : l'ancien comme le nouveau secret permettent de reprendre ;
+ *    - `mode: 'revocation'` : révocation d'un secret compromis, aucune enveloppe ouvrable avec l'ancien
+ *      secret n'est publiée (seul le nouveau secret peut poursuivre et ouvrir le coffre) ;
  * 2. rechiffre tous les enregistrements par lots, avec progression visible ;
  * 3. remplace les enveloppes. Une interruption est reprise au prochain déverrouillage.
  */
 export async function commitRecoveryPhraseRotation(
-  options: { password?: string } = {}
+  options: { password?: string; mode?: KeyRotationMode } = {}
 ): Promise<ReencryptResult> {
   const user = requireUser();
   const draft = rotationDraft;
@@ -912,6 +1119,7 @@ export async function commitRecoveryPhraseRotation(
     next: draft.dek,
     nextPhraseEntropy: draft.entropy,
     password: passwordAccount ? options.password : null,
+    mode: options.mode ?? 'convenience',
   });
   await writeCryptoDoc(user.uid, prepared);
   wipeDraft(draft);
@@ -919,7 +1127,7 @@ export async function commitRecoveryPhraseRotation(
 
   const ring = new Map(keys.ring);
   ring.set(draft.dek.keyId, draft.dek.key);
-  setSessionKeys(user.uid, draft.dek, ring, Boolean(currentDoc?.legacyMigratedAt));
+  publishSessionKeys(user.uid, draft.dek, ring, currentDoc);
   setStudioVaultState({ rotationPending: true });
 
   const result = await completeKeyRotation(getRecordKeys(user.uid)!);
@@ -949,6 +1157,7 @@ export async function destroyStudioVaultAndData(): Promise<void> {
       await deleteDocument(name, d.id);
     }
   }
+  await writeRawUserWritingStyle(uid, '').catch(() => undefined);
   await deleteUserSetting(uid, CRYPTO_SETTING_KEY);
   currentDoc = null;
   await purgeSensitiveStudioStorage();
